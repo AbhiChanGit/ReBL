@@ -1,4 +1,3 @@
-import openai
 import datetime
 import math
 import time 
@@ -6,11 +5,12 @@ import json
 import tiktoken
 from utils import *
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 # Replace your key here 
 load_dotenv()
-openai.organization = os.getenv('OPENAI_ORGANIZE')
-openai.api_key = os.getenv('OPENAI_API_KEY')
+client = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
 
 def count_tokens(message):
     encoding = tiktoken.encoding_for_model("gpt-4")
@@ -35,6 +35,20 @@ def truncate_message(message, n):
         truncated_message = encoding.decode(truncated_tokens)
         return True, truncated_message
 
+def convert_history_to_gemini(history):
+    contents = []
+    system_instruction = None
+    for msg in history:
+        role = msg.get('role')
+        content = msg.get('content', '')
+        if role == 'system':
+            system_instruction = content
+        elif role == 'user':
+            contents.append({'role': 'user', 'parts': [{'text': content}]})
+        elif role == 'assistant':
+            contents.append({'role': 'model', 'parts': [{'text': content}]})
+    return contents, system_instruction
+
 def process_history(prompt, history, max_tokens, threshold):
     tokens_in_chat_history = count_chat_history_tokens(history)
    
@@ -47,39 +61,44 @@ def process_history(prompt, history, max_tokens, threshold):
         
         print('summarize==========================================')
         history.append({"role": "user", "content": 'The conversation is about to exceed the limit, before we continue the reproduction process. Can you summarize the above conversation. Note that You shouldn\'summary the rule and keep the rules as original since the rules are the standards.'})
-        response = openai.ChatCompletion.create(
-                model="gpt-4",
-                messages=history,
-                max_tokens=max_tokens-count_chat_history_tokens(history)-300,
-                n=1,
-                stop=None,
-                temperature=0.3,
-            )
-        message = response["choices"][0]["message"]["content"]
+        contents, system_instruction = convert_history_to_gemini(history)
+        config = types.GenerateContentConfig(
+            max_output_tokens=max_tokens-count_chat_history_tokens(history)-300,
+            temperature=0.3,
+        )
+        if system_instruction:
+            config.system_instruction = system_instruction
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contents,
+            config=config,
+        )
+        message = response.text
         print(message)
-        history = load_training_prompts('./training_prompts_ori.json')
+        history = load_training_prompts('./prompts/training_prompts_ori.json')
         history.append({"role": "user", "content": message})
        
     history.append({"role": "user", "content": prompt})
   
     return history
 
-def generate_text(prompt, history, package_name=None, model="gpt-4", max_tokens=128000, attempts = 3):
+def generate_text(prompt, history, package_name=None, model="gemini-2.5-flash", max_tokens=128000, attempts = 3):
     
     history = process_history(prompt, history, max_tokens, threshold = 0.75)
 
     for times in range(attempts):  # retry up to 3 times
         try:
-            response = openai.ChatCompletion.create(
+            contents, system_instruction = convert_history_to_gemini(history)
+            config = types.GenerateContentConfig(temperature=0.3)
+            if system_instruction:
+                config.system_instruction = system_instruction
+            response = client.models.generate_content(
                 model=model,
-                messages=history,
-                #max_tokens=max_tokens,
-                n=1,
-                stop=None,
-                temperature=0.3,
+                contents=contents,
+                config=config,
             )
             return response, history
-        except openai.OpenAIError as e:
+        except Exception as e:
             print(f"Attempt {times + 1} failed with error: {str(e)}")
             if times < 2: 
                 if package_name is not None:
@@ -103,11 +122,7 @@ def save_chat_history(history, package_name):
         json.dump(history, file)
 
 def get_model_name(response):
-     model_name = response["model"]
-     return model_name
+     return getattr(response, "model_version", "gemini")
 
 def get_message(response):
-    message = response["choices"][0]["message"]["content"]
-    return message
-
-
+    return response.text
